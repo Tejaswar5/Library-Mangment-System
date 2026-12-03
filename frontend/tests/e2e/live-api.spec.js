@@ -9,10 +9,13 @@ const testPassword = 'E2e-LibraCore-Test-Password-2026!'
 const bookId = 'E2E-LIVE-CATALOGUE-001'
 
 async function openSignIn(page) {
+  await page.goto('/')
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
   const toggle = navigation.getByRole('button', { name: 'Open library navigation' })
   if (await toggle.isVisible()) await toggle.click()
-  await navigation.getByRole('button', { name: 'My Pass' }).click()
+  const myPass = navigation.getByRole('button', { name: 'My Pass' })
+  await expect(myPass).toBeVisible()
+  await myPass.click()
 }
 
 async function findLiveTestBook(page) {
@@ -37,7 +40,6 @@ test('browser displays a live MongoDB-backed book and its physical-copy availabi
 
 
 test('student reserves a real copy, librarian issues it, and the return restores availability', async ({ page }) => {
-  await page.goto('/')
   await openSignIn(page)
   await page.getByLabel('Email').fill(studentEmail)
   await page.getByLabel('Password').fill(testPassword)

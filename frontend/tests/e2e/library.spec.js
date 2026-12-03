@@ -94,3 +94,17 @@ test('public navigation links to library sections and collapses accessibly on mo
   }
   await expect(page.locator('#collections')).toBeInViewport()
 })
+
+test('My Pass remains reachable from the expanded mobile navigation', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/')
+
+  const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+  const toggle = navigation.getByRole('button', { name: 'Open library navigation' })
+  await toggle.click()
+
+  const myPass = navigation.getByRole('button', { name: 'My Pass' })
+  await expect(myPass).toBeVisible()
+  await myPass.click()
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+})
