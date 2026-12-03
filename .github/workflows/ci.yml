@@ -1,0 +1,116 @@
+name: LibraCore CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:8.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\").ok'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      NODE_ENV: test
+      JWT_ACCESS_SECRET: ci-only-secret-do-not-use-outside-github-actions-1234567890
+      QR_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - name: Backend tests (requires isolated MongoDB service)
+        run: npm test
+        env:
+          MONGODB_TEST_URI: mongodb://127.0.0.1:27017/libracore_ci
+      - name: 100K import test (manual opt-in only)
+        if: ${{ vars.RUN_100K_IMPORT_TEST == 'true' }}
+        run: npm run test:catalog100k
+        env:
+          NODE_ENV: test
+          MONGODB_TEST_URI: mongodb://127.0.0.1:27017/libracore_ci_100k
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - name: Mocked browser tests (no live API required)
+        run: npm run test:e2e
+
+  integration-e2e:
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:8.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\").ok'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      NODE_ENV: test
+      PORT: 8000
+      MONGODB_URI: mongodb://127.0.0.1:27017/libracore_e2e
+      JWT_ACCESS_SECRET: ci-only-secret-do-not-use-outside-github-actions-1234567890
+      QR_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+      API_PROXY_TARGET: http://127.0.0.1:8000
+      LIVE_API_E2E: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install backend dependencies
+        run: npm ci --prefix backend
+      - name: Install frontend dependencies
+        run: npm ci --prefix frontend
+      - name: Seed isolated MongoDB integration fixture
+        run: npm run seed:e2e --prefix backend
+      - name: Start API and wait for MongoDB readiness
+        run: |
+          npm start --prefix backend > /tmp/libracore-api.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8000/health/ready; then
+              exit 0
+            fi
+            sleep 2
+          done
+          cat /tmp/libracore-api.log
+          exit 1
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Run browser tests against live API and MongoDB
+        working-directory: frontend
+        run: npm run test:e2e

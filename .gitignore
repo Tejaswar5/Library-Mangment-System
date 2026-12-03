@@ -1,0 +1,18 @@
+*.sqlite3
+*.db
+.env
+node_modules/
+dist/
+backend/.env
+frontend/.env.local
+frontend/.env.*.local
+backend/data/import-errors/
+
+# Local production configuration, secrets, backups and test artifacts
+.env.*
+!.env.example
+!.env.production.example
+backups/
+playwright-report/
+test-results/
+coverage/
