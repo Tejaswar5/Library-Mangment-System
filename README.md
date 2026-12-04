@@ -219,6 +219,120 @@ local live run, use the guarded PowerShell runner from the project root:
 .\scripts\run-live-e2e.ps1
 ```
 
+## Jira planning guide
+
+Jira can be used to plan and track future LibraCore improvements. This guide is
+a suggested setup; it does not mean Jira was used during the original project
+work or that the proposed follow-up items are already complete. Create the
+project and issues in your Jira site; issue keys below are examples, since Jira
+assigns the actual keys when issues are created.
+
+### Create the project
+
+1. Sign in to [Jira](https://www.atlassian.com/software/jira).
+2. Create a **Scrum** project named **Library Management System**. A
+   **team-managed** project is a simple choice for an individual or small team.
+3. If available, use `LMS` as the project key, then open the project **Backlog**.
+   The project key and issue numbers are controlled by Jira.
+
+### Add epics and stories
+
+Create these epics as larger areas of work:
+
+- `LMS-EPIC-1: Registration`
+- `LMS-EPIC-2: Book Catalog`
+- `LMS-EPIC-3: Book Transactions`
+- `LMS-EPIC-4: Quality and Release`
+
+Add these example stories to the backlog and associate them with the relevant
+epic. Treat them as review and verification work where the feature already
+exists; create implementation work only for a gap confirmed during review.
+
+| Example key | User story | Epic |
+| --- | --- | --- |
+| LMS-1 | As a library user, I want to register so that I can use the system. | Registration |
+| LMS-2 | As a user, I want to view the book catalog so that I can find books. | Book Catalog |
+| LMS-3 | As a user, I want to search for a book by title so that I can locate it quickly. | Book Catalog |
+| LMS-4 | As a library user, I want to record a book transaction so that borrowing activity is tracked. | Book Transactions |
+| LMS-5 | As a developer, I want automated tests so that changes do not break existing functionality. | Quality and Release |
+
+### Acceptance criteria and tasks
+
+For **LMS-2: View Book Catalog**, use criteria that match the current API:
+
+- `GET /api/v1/library/books` returns active catalogue entries and pagination
+  metadata.
+- Entries include supported book fields and physical-copy counts, including
+  `availableCopies`.
+- Invalid pagination, search, category, or sort parameters return an
+  appropriate client error.
+- Tests cover the catalogue response and invalid-request behavior.
+- Returned copy-availability counts agree with the corresponding database
+  records.
+
+Possible tasks under this story are to review the existing catalogue endpoint,
+verify or update retrieval behavior, check request validation and error
+responses, add or run relevant API tests, and update this documentation if the
+API contract changes. The implementation is in
+`backend/routes/library.js`; use the project check and test commands above and
+the live end-to-end workflow when appropriate.
+
+Assign tasks to yourself if working solo. Use story points or hours only if
+they help your planning. Keep issue acceptance criteria current with the
+application; do not mark planned behavior as implemented.
+
+### Suggested future sprint outline
+
+These are optional planning examples, not a record of completed work. Adjust
+them after reviewing the backlog and avoid scheduling existing functionality
+as new implementation.
+
+**Sprint 1 — Core API and data validation** (for example, two weeks)
+
+- Review registration and catalogue behavior against their API contracts.
+- Identify and implement any confirmed input-validation or error-handling gaps.
+- Verify database consistency and test the selected workflows.
+
+**Sprint 2 — Transactions and quality** (for example, two weeks)
+
+- Review book issue and return behavior and test valid, invalid, and boundary
+  cases.
+- Fix defects found during testing and run regression checks.
+- Update documentation if behavior or setup instructions change.
+
+**Sprint 3 — Portfolio readiness** (for example, two weeks)
+
+- Review API documentation and setup instructions.
+- Check GitHub Actions results and fix any remaining issues.
+- Verify the project from a clean setup and add screenshots only if they are
+  available and current.
+
+In the Jira backlog, choose **Create sprint**, move in the selected issues, and
+start the sprint only when ready. During development, move each issue through
+**To Do**, **In Progress**, **In Review**, and **Done**; use **Done** only after
+the acceptance criteria have been met. A branch such as
+`LMS-2-catalog-validation` and a commit such as `LMS-2 Add catalog validation`
+can help associate code changes with an issue. Jira/GitHub integration depends
+on the configuration of your accounts.
+
+At the end of a sprint, review which issues met their acceptance criteria,
+return unfinished work to the backlog or a future sprint, and record
+retrospective notes to guide the next sprint.
+
+### Jira terminology
+
+| Jira term | Meaning for LibraCore |
+| --- | --- |
+| Project | The overall Library Management System work |
+| Epic | A larger feature area, such as Book Catalog |
+| User story | A feature described from a user's point of view |
+| Task | A specific piece of implementation, review, or testing work |
+| Bug | A defect that needs investigation or fixing |
+| Sprint | A fixed period of selected work, often one or two weeks |
+| Backlog | The prioritized list of work not yet started |
+| Board | A visual view of work by status |
+| Acceptance criteria | Conditions that must be met before an issue is complete |
+
 It refuses database names that do not end in `_e2e`, refuses to take over port
 8000, seeds its own disposable student/librarian/book fixture, starts the API,
 waits for `/health/ready`, runs Playwright, and shuts the API process down.
