@@ -16,12 +16,32 @@ export default function StudentReservations() {
     }
   }, [])
 
-  useEffect(() => {
-    refresh()
-    const listener = () => refresh()
-    window.addEventListener('libracore:reservation-updated', listener)
-    return () => window.removeEventListener('libracore:reservation-updated', listener)
-  }, [refresh])
+
+useEffect(() => {
+  let isMounted = true
+
+  getStudentReservations()
+    .then((result) => {
+      if (!isMounted) return
+      setItems(result.data)
+      setError('')
+    })
+    .catch((requestError) => {
+      if (isMounted) setError(requestError.message)
+    })
+
+  const listener = () => {
+    void refresh()
+  }
+
+  window.addEventListener('libracore:reservation-updated', listener)
+
+  return () => {
+    isMounted = false
+    window.removeEventListener('libracore:reservation-updated', listener)
+  }
+}, [refresh])
+
 
   async function cancel(id) {
     setBusyId(id)

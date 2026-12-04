@@ -15,7 +15,25 @@ export default function ReservationQueue() {
     }
   }, [])
 
-  useEffect(() => { refresh() }, [refresh])
+
+useEffect(() => {
+  let isMounted = true
+
+  getReservations()
+    .then((result) => {
+      if (!isMounted) return
+      setItems(result.data)
+      setError('')
+    })
+    .catch((requestError) => {
+      if (isMounted) setError(requestError.message)
+    })
+
+  return () => {
+    isMounted = false
+  }
+}, [])
+
 
   return (
     <article className="panel reservation-panel" id="reservations">
