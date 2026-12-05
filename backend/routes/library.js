@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { Router } from 'express'
 import { z } from 'zod'
+import mongoose from 'mongoose'
 import multer from 'multer'
 import rateLimit from 'express-rate-limit'
 import { fileURLToPath } from 'node:url'
@@ -28,6 +29,33 @@ import {
 import { authenticate, authorize } from '../middleware/auth.js'
 
 const router = Router()
+
+async function withOptionalTransaction(work) {
+  const client = mongoose.connection.getClient()
+  const topology = await client
+    .db()
+    .admin()
+    .command({ hello: 1 })
+
+  // Standalone MongoDB does not support transactions.
+  if (!topology.setName && topology.msg !== 'isdbgrid') {
+    return work(null)
+  }
+
+  const session = await mongoose.startSession()
+
+  try {
+    let result
+
+    await session.withTransaction(async () => {
+      result = await work(session)
+    })
+
+    return result
+  } finally {
+    await session.endSession()
+  }
+}
 
 // --------------------------------------------------
 // Configuration
@@ -2264,73 +2292,96 @@ router.post(
         throw apiError(404, 'Book not found')
       }
 
-      const availableCopy = await BookCopy.findOneAndUpdate(
-        {
-          bookId,
-          status: 'available',
-        },
-        {
-          $set: {
-            status: 'reserved',
-          },
-        },
-        {
+      const result = await withOptionalTransaction(async (session) => {
+        const copyOptions = {
           new: true,
           sort: {
             createdAt: 1,
             _id: 1,
           },
         }
-      ).lean()
 
-      try {
-        const reservation = await Reservation.create({
-          bookId,
-          studentId,
-          status: availableCopy ? 'ready' : 'queued',
-          active: true,
-          reservedCopyId: availableCopy?.copyId || '',
-          expiresAt: availableCopy
-            ? new Date(
-                Date.now() +
-                reservationHoldHours * 60 * 60 * 1000
-              )
-            : null,
-        })
-
-        response.status(201).json({
-          data: {
-            reservation,
-            message: availableCopy
-              ? 'A copy is ready for collection.'
-              : 'You have joined the waitlist.',
-          },
-        })
-      } catch (error) {
-        if (availableCopy) {
-          await BookCopy.updateOne(
-            {
-              _id: availableCopy._id,
-              status: 'reserved',
-            },
-            {
-              $set: {
-                status: 'available',
-              },
-            }
-          )
+        if (session) {
+          copyOptions.session = session
         }
 
-        if (error.code === 11000) {
-          throw apiError(
+        const availableCopy = await BookCopy.findOneAndUpdate(
+          {
+            bookId,
+            status: 'available',
+          },
+          {
+            $set: {
+              status: 'reserved',
+            },
+          },
+          copyOptions
+        ).lean()
+
+        try {
+          const reservationData = {
+            bookId,
+            studentId,
+            status: availableCopy ? 'ready' : 'queued',
+            active: true,
+            reservedCopyId: availableCopy?.copyId || '',
+            expiresAt: availableCopy
+              ? new Date(
+                  Date.now() +
+                  reservationHoldHours * 60 * 60 * 1000
+                )
+              : null,
+          }
+
+          const createOptions = session ? { session } : {}
+          const [reservation] = await Reservation.create(
+            [reservationData],
+            createOptions
+          )
+
+          return {
+            reservation,
+            availableCopy,
+          }
+        } catch (error) {
+          // A transaction rollback restores the claimed copy.
+          // Standalone MongoDB needs the original compensation.
+          if (!session && availableCopy) {
+            await BookCopy.updateOne(
+              {
+                _id: availableCopy._id,
+                status: 'reserved',
+              },
+              {
+                $set: {
+                  status: 'available',
+                },
+              }
+            )
+          }
+
+          throw error
+        }
+      })
+
+      response.status(201).json({
+        data: {
+          reservation: result.reservation,
+          message: result.availableCopy
+            ? 'A copy is ready for collection.'
+            : 'You have joined the waitlist.',
+        },
+      })
+    } catch (error) {
+      if (error.code === 11000) {
+        return next(
+          apiError(
             409,
             'You already have an active reservation for this book'
           )
-        }
-
-        throw error
+        )
       }
-    } catch (error) {
+
       next(error)
     }
   }
@@ -2361,40 +2412,56 @@ router.delete(
         filter.studentId = request.user.studentId
       }
 
-      const reservation = await Reservation.findOneAndUpdate(
-        filter,
-        {
-          $set: {
-            status: 'cancelled',
-            active: false,
-          },
-        },
-        {
-          new: true,
+      const reservation = await withOptionalTransaction(async (session) => {
+        const reservationOptions = { new: true }
+
+        if (session) {
+          reservationOptions.session = session
         }
-      ).lean()
 
-      if (!reservation) {
-        throw apiError(
-          404,
-          'Active reservation not found'
-        )
-      }
-
-      if (reservation.reservedCopyId) {
-        await BookCopy.updateOne(
-          {
-            copyId: reservation.reservedCopyId,
-            status: 'reserved',
-          },
+        const updatedReservation = await Reservation.findOneAndUpdate(
+          filter,
           {
             $set: {
-              status: 'available',
+              status: 'cancelled',
+              active: false,
             },
-          }
-        )
-      }
+          },
+          reservationOptions
+        ).lean()
 
+        if (!updatedReservation) {
+          throw apiError(
+            404,
+            'Active reservation not found'
+          )
+        }
+
+        if (updatedReservation.reservedCopyId) {
+          const copyOptions = {}
+
+          if (session) {
+            copyOptions.session = session
+          }
+
+          await BookCopy.updateOne(
+            {
+              copyId: updatedReservation.reservedCopyId,
+              status: 'reserved',
+            },
+            {
+              $set: {
+                status: 'available',
+              },
+            },
+            copyOptions
+          )
+        }
+
+        return updatedReservation
+      })
+
+      // Promote the waitlist only after the cancellation commits.
       await promoteWaitlist(reservation.bookId)
 
       response.json({ data: reservation })
@@ -2406,6 +2473,8 @@ router.delete(
 
 // --------------------------------------------------
 // Create a book
+// --------------------------------------------------
+
 // --------------------------------------------------
 
 router.post(
@@ -3026,9 +3095,9 @@ router.post(
     let copy
     let transaction
     let reservation
-
     let copyPreviousStatus = 'available'
     let bookLoanCountIncremented = false
+    let transactionSupported = false
 
     try {
       const input = withValidation(
@@ -3135,205 +3204,249 @@ router.post(
 
       await expireReservations(bookId)
 
-      reservation = await Reservation.findOne({
-        bookId,
-        studentId: input.studentId,
-        status: 'ready',
-        active: true,
-        expiresAt: { $gt: new Date() },
-      })
-        .sort({ queuedAt: 1 })
-        .lean()
+      const issuedTransaction = await withOptionalTransaction(
+        async (session) => {
+          // Reset captured state in case MongoDB retries the callback.
+          copy = null
+          transaction = null
+          reservation = null
+          copyPreviousStatus = 'available'
+          bookLoanCountIncremented = false
+          transactionSupported = Boolean(session)
 
-      if (
-        reservation?.reservedCopyId &&
-        input.copyBarcode &&
-        input.copyBarcode !== reservation.reservedCopyId
-      ) {
-        throw apiError(
-          409,
-          'This student has a reserved copy. Scan the reserved copy QR or issue the reserved copy ID.'
-        )
-      }
-
-      const copyFilter = reservation?.reservedCopyId
-        ? {
-            copyId: reservation.reservedCopyId,
+          const reservationQuery = Reservation.findOne({
             bookId,
-            status: 'reserved',
+            studentId: input.studentId,
+            status: 'ready',
+            active: true,
+            expiresAt: { $gt: new Date() },
+          }).sort({ queuedAt: 1 })
+
+          if (session) {
+            reservationQuery.session(session)
           }
-        : input.copyBarcode
-          ? {
-              barcode: input.copyBarcode,
-              bookId,
-              status: 'available',
-            }
-          : {
-              bookId,
-              status: 'available',
-            }
 
-      copyPreviousStatus = reservation?.reservedCopyId
-        ? 'reserved'
-        : 'available'
+          const activeReservation = await reservationQuery.lean()
 
-      copy = await BookCopy.findOneAndUpdate(
-        copyFilter,
-        {
-          $set: {
-            status: 'borrowed',
-          },
-        },
-        {
-          new: true,
-          sort: {
-            createdAt: 1,
-          },
-        }
-      ).lean()
+          if (
+            activeReservation?.reservedCopyId &&
+            input.copyBarcode &&
+            input.copyBarcode !== activeReservation.reservedCopyId
+          ) {
+            throw apiError(
+              409,
+              'This student has a reserved copy. Scan the reserved copy QR or issue the reserved copy ID.'
+            )
+          }
 
-      if (!copy) {
-        throw apiError(
-          409,
-          reservation
-            ? 'Reserved copy is no longer available. Refresh and retry.'
-            : 'No available copies'
-        )
-      }
+          const copyFilter = activeReservation?.reservedCopyId
+            ? {
+                copyId: activeReservation.reservedCopyId,
+                bookId,
+                status: 'reserved',
+              }
+            : input.copyBarcode
+              ? {
+                  barcode: input.copyBarcode,
+                  bookId,
+                  status: 'available',
+                }
+              : {
+                  bookId,
+                  status: 'available',
+                }
 
-      const issueDate = new Date()
+          copyPreviousStatus = activeReservation?.reservedCopyId
+            ? 'reserved'
+            : 'available'
 
-      const dueDate = new Date(
-        issueDate.getTime() +
-        policy.loanPeriodDays * 86400000
-      )
-
-      const updatedBook = await Book.updateOne(
-        {
-          bookId,
-          activeLoans: { $lt: book.stock },
-        },
-        {
-          $inc: {
-            activeLoans: 1,
-          },
-        }
-      )
-
-      if (!updatedBook.modifiedCount) {
-        throw apiError(409, 'No available copies')
-      }
-
-      bookLoanCountIncremented = true
-
-      transaction = await BorrowTransaction.create({
-        bookCopyId: copy.copyId,
-        bookId,
-        studentId: input.studentId,
-        issuedBy: request.user._id,
-        issueDate,
-        dueDate,
-      })
-
-      if (reservation) {
-        const fulfilledReservation =
-          await Reservation.findOneAndUpdate(
-            {
-              _id: reservation._id,
-              status: 'ready',
-              active: true,
+          const copyOptions = {
+            new: true,
+            sort: {
+              createdAt: 1,
             },
+          }
+
+          if (session) {
+            copyOptions.session = session
+          }
+
+          copy = await BookCopy.findOneAndUpdate(
+            copyFilter,
             {
               $set: {
-                status: 'fulfilled',
-                active: false,
-                fulfilledAt: new Date(),
+                status: 'borrowed',
               },
             },
-            {
-              new: true,
-            }
+            copyOptions
           ).lean()
 
-        if (!fulfilledReservation) {
-          throw apiError(
-            409,
-            'Reservation changed while issuing this copy. Please retry.'
+          if (!copy) {
+            throw apiError(
+              409,
+              activeReservation
+                ? 'Reserved copy is no longer available. Refresh and retry.'
+                : 'No available copies'
+            )
+          }
+
+          reservation = activeReservation
+
+          const issueDate = new Date()
+          const dueDate = new Date(
+            issueDate.getTime() +
+            policy.loanPeriodDays * 86400000
           )
-        }
 
-        reservation = fulfilledReservation
-      }
+          const bookUpdateOptions = session ? { session } : {}
 
-      await AuditLog.create({
-        actorId: request.user._id,
-        action: 'library.transaction.issued',
-        entityType: 'borrow_transaction',
-        entityId: String(transaction._id),
-
-        metadata: {
-          studentId: input.studentId,
-          bookId,
-          bookCopyId: copy.copyId,
-        },
-
-        ipAddress: request.ip,
-      })
-
-      response.status(201).json({
-        data: transaction,
-      })
-    } catch (error) {
-      if (transaction) {
-        await BorrowTransaction.deleteOne({
-          _id: transaction._id,
-        })
-      }
-
-      if (
-        reservation?._id &&
-        reservation.status === 'fulfilled'
-      ) {
-        await Reservation.updateOne(
-          {
-            _id: reservation._id,
-            status: 'fulfilled',
-          },
-          {
-            $set: {
-              status: 'ready',
-              active: true,
-              fulfilledAt: null,
-            },
-          }
-        )
-      }
-
-      if (copy) {
-        await BookCopy.updateOne(
-          {
-            _id: copy._id,
-            status: 'borrowed',
-          },
-          {
-            $set: {
-              status: copyPreviousStatus,
-            },
-          }
-        )
-
-        if (bookLoanCountIncremented) {
-          await Book.updateOne(
+          const updatedBook = await Book.updateOne(
             {
-              bookId: copy.bookId,
-              activeLoans: { $gt: 0 },
+              bookId,
+              activeLoans: { $lt: book.stock },
             },
             {
               $inc: {
-                activeLoans: -1,
+                activeLoans: 1,
+              },
+            },
+            bookUpdateOptions
+          )
+
+          if (!updatedBook.modifiedCount) {
+            throw apiError(409, 'No available copies')
+          }
+
+          bookLoanCountIncremented = true
+
+          const createOptions = session ? { session } : {}
+
+          const [createdTransaction] = await BorrowTransaction.create(
+            [{
+              bookCopyId: copy.copyId,
+              bookId,
+              studentId: input.studentId,
+              issuedBy: request.user._id,
+              issueDate,
+              dueDate,
+            }],
+            createOptions
+          )
+
+          transaction = createdTransaction
+
+          if (activeReservation) {
+            const reservationOptions = { new: true }
+
+            if (session) {
+              reservationOptions.session = session
+            }
+
+            const fulfilledReservation =
+              await Reservation.findOneAndUpdate(
+                {
+                  _id: activeReservation._id,
+                  status: 'ready',
+                  active: true,
+                },
+                {
+                  $set: {
+                    status: 'fulfilled',
+                    active: false,
+                    fulfilledAt: new Date(),
+                  },
+                },
+                reservationOptions
+              ).lean()
+
+            if (!fulfilledReservation) {
+              throw apiError(
+                409,
+                'Reservation changed while issuing this copy. Please retry.'
+              )
+            }
+
+            reservation = fulfilledReservation
+          }
+
+          await AuditLog.create(
+            [{
+              actorId: request.user._id,
+              action: 'library.transaction.issued',
+              entityType: 'borrow_transaction',
+              entityId: String(transaction._id),
+              metadata: {
+                studentId: input.studentId,
+                bookId,
+                bookCopyId: copy.copyId,
+              },
+              ipAddress: request.ip,
+            }],
+            createOptions
+          )
+
+          return transaction
+        }
+      )
+
+      response.status(201).json({
+        data: issuedTransaction,
+      })
+    } catch (error) {
+      // Transactional writes are rolled back by MongoDB.
+      // Keep compensating cleanup only for standalone MongoDB.
+      if (!transactionSupported) {
+        if (transaction) {
+          await BorrowTransaction.deleteOne({
+            _id: transaction._id,
+          })
+        }
+
+        if (
+          reservation?._id &&
+          reservation.status === 'fulfilled'
+        ) {
+          await Reservation.updateOne(
+            {
+              _id: reservation._id,
+              status: 'fulfilled',
+            },
+            {
+              $set: {
+                status: 'ready',
+                active: true,
+                fulfilledAt: null,
               },
             }
           )
+        }
+
+        if (copy) {
+          await BookCopy.updateOne(
+            {
+              _id: copy._id,
+              status: 'borrowed',
+            },
+            {
+              $set: {
+                status: copyPreviousStatus,
+              },
+            }
+          )
+
+          if (bookLoanCountIncremented) {
+            await Book.updateOne(
+              {
+                bookId: copy.bookId,
+                activeLoans: { $gt: 0 },
+              },
+              {
+                $inc: {
+                  activeLoans: -1,
+                },
+              }
+            )
+          }
         }
       }
 
@@ -3343,7 +3456,10 @@ router.post(
 )
 
 // --------------------------------------------------
+// --------------------------------------------------
 // Return transaction
+// --------------------------------------------------
+
 // Administrator and librarian only
 // --------------------------------------------------
 
@@ -3351,142 +3467,178 @@ router.post(
   '/transactions/:transactionId/return',
   authorize('admin', 'librarian'),
   async (request, response, next) => {
-    let returned
-    let copy
-    let fine
-
+    let returned = null
+    let copy = null
+    let fine = null
     let bookLoanCountDecremented = false
+    let transactionSupported = false
 
     try {
-      const active = await BorrowTransaction.findOne({
-        _id: request.params.transactionId,
-        status: 'active',
-      }).lean()
+      const result = await withOptionalTransaction(async (session) => {
+        // Reset captured values if MongoDB retries the transaction.
+        returned = null
+        copy = null
+        fine = null
+        bookLoanCountDecremented = false
+        transactionSupported = Boolean(session)
 
-      if (!active) {
-        throw apiError(
-          404,
-          'Active borrowing transaction not found'
-        )
-      }
+        const queryOptions = session ? { session } : {}
 
-      const settings =
-        await LibrarySettings.findById('default').lean()
-
-      const policy =
-        settings || new LibrarySettings()
-
-      const now = new Date()
-
-      const overdueDays = Math.max(
-        0,
-        Math.ceil(
-          (now.getTime() - active.dueDate.getTime()) /
-          86400000
-        )
-      )
-
-      const fineAmountMinor = Math.min(
-        overdueDays * policy.finePerDayMinor,
-        policy.maximumFineMinor
-      )
-
-      returned = await BorrowTransaction.findOneAndUpdate(
-        {
-          _id: active._id,
+        const active = await BorrowTransaction.findOne({
+          _id: request.params.transactionId,
           status: 'active',
-        },
-        {
-          $set: {
-            status: 'returned',
-            returnedAt: now,
-            returnedBy: request.user._id,
-            fineAmountMinor,
-          },
-        },
-        {
-          new: true,
+        }, null, queryOptions).lean()
+
+        if (!active) {
+          throw apiError(
+            404,
+            'Active borrowing transaction not found'
+          )
         }
-      ).lean()
 
-      if (!returned) {
-        throw apiError(
-          409,
-          'Transaction was already returned'
+        const settings =
+          await LibrarySettings.findById(
+            'default',
+            null,
+            queryOptions
+          ).lean()
+
+        const policy =
+          settings || new LibrarySettings()
+
+        const now = new Date()
+
+        const overdueDays = Math.max(
+          0,
+          Math.ceil(
+            (now.getTime() - active.dueDate.getTime()) /
+            86400000
+          )
         )
-      }
 
-      copy = await BookCopy.findOneAndUpdate(
-        {
-          copyId: active.bookCopyId,
-          status: 'borrowed',
-        },
-        {
-          $set: {
-            status: 'available',
+        const fineAmountMinor = Math.min(
+          overdueDays * policy.finePerDayMinor,
+          policy.maximumFineMinor
+        )
+
+        const updateOptions = { new: true }
+        if (session) updateOptions.session = session
+
+        returned = await BorrowTransaction.findOneAndUpdate(
+          {
+            _id: active._id,
+            status: 'active',
           },
-        },
-        {
-          new: true,
-        }
-      ).lean()
-
-      if (!copy) {
-        throw apiError(
-          409,
-          'The issued book copy is not in borrowed status'
-        )
-      }
-
-      const bookUpdate = await Book.updateOne(
-        {
-          bookId: active.bookId,
-          activeLoans: { $gt: 0 },
-        },
-        {
-          $inc: {
-            activeLoans: -1,
+          {
+            $set: {
+              status: 'returned',
+              returnedAt: now,
+              returnedBy: request.user._id,
+              fineAmountMinor,
+            },
           },
+          updateOptions
+        ).lean()
+
+        if (!returned) {
+          throw apiError(
+            409,
+            'Transaction was already returned'
+          )
         }
-      )
 
-      if (!bookUpdate.modifiedCount) {
-        throw apiError(
-          409,
-          'Book loan inventory is inconsistent'
+        copy = await BookCopy.findOneAndUpdate(
+          {
+            copyId: active.bookCopyId,
+            status: 'borrowed',
+          },
+          {
+            $set: {
+              status: 'available',
+            },
+          },
+          updateOptions
+        ).lean()
+
+        if (!copy) {
+          throw apiError(
+            409,
+            'The issued book copy is not in borrowed status'
+          )
+        }
+
+        const bookUpdateOptions = {}
+        if (session) bookUpdateOptions.session = session
+
+        const bookUpdate = await Book.updateOne(
+          {
+            bookId: active.bookId,
+            activeLoans: { $gt: 0 },
+          },
+          {
+            $inc: {
+              activeLoans: -1,
+            },
+          },
+          bookUpdateOptions
         )
-      }
 
-      bookLoanCountDecremented = true
+        if (!bookUpdate.modifiedCount) {
+          throw apiError(
+            409,
+            'Book loan inventory is inconsistent'
+          )
+        }
 
-      if (fineAmountMinor > 0) {
-        fine = await Fine.create({
-          studentId: active.studentId,
-          transactionId: active._id,
-          kind: 'overdue',
-          amountMinor: fineAmountMinor,
-          outstandingMinor: fineAmountMinor,
-          reason:
-            `${overdueDays} overdue day${overdueDays === 1 ? '' : 's'}`,
-        })
-      }
+        bookLoanCountDecremented = true
 
-      await AuditLog.create({
-        actorId: request.user._id,
-        action: 'library.transaction.returned',
-        entityType: 'borrow_transaction',
-        entityId: String(returned._id),
+        if (fineAmountMinor > 0) {
+          const fineOptions = session ? { session } : {}
 
-        metadata: {
-          studentId: active.studentId,
-          bookId: active.bookId,
+          const [createdFine] = await Fine.create(
+            [{
+              studentId: active.studentId,
+              transactionId: active._id,
+              kind: 'overdue',
+              amountMinor: fineAmountMinor,
+              outstandingMinor: fineAmountMinor,
+              reason:
+                `${overdueDays} overdue day${overdueDays === 1 ? '' : 's'}`,
+            }],
+            fineOptions
+          )
+
+          fine = createdFine
+        }
+
+        const auditOptions = session ? { session } : {}
+
+        await AuditLog.create(
+          [{
+            actorId: request.user._id,
+            action: 'library.transaction.returned',
+            entityType: 'borrow_transaction',
+            entityId: String(returned._id),
+            metadata: {
+              studentId: active.studentId,
+              bookId: active.bookId,
+              fineAmountMinor,
+            },
+            ipAddress: request.ip,
+          }],
+          auditOptions
+        )
+
+        return {
+          returned,
           fineAmountMinor,
-        },
-
-        ipAddress: request.ip,
+          overdueDays,
+          bookId: active.bookId,
+        }
       })
 
-      await promoteWaitlist(active.bookId).catch(
+      // Promote the waitlist only after the return has committed.
+      await promoteWaitlist(result.bookId).catch(
         (error) =>
           console.warn(
             'Could not promote reservation waitlist:',
@@ -3495,58 +3647,62 @@ router.post(
       )
 
       response.json({
-        data: returned,
-        fine_amount_minor: fineAmountMinor,
-        overdue_days: overdueDays,
+        data: result.returned,
+        fine_amount_minor: result.fineAmountMinor,
+        overdue_days: result.overdueDays,
       })
     } catch (error) {
-      if (fine) {
-        await Fine.deleteOne({
-          _id: fine._id,
-        })
-      }
+      // Standalone MongoDB fallback needs manual compensation.
+      // Replica-set transactions roll back these changes automatically.
+      if (!transactionSupported) {
+        if (fine) {
+          await Fine.deleteOne({
+            _id: fine._id,
+          })
+        }
 
-      if (returned) {
-        await BorrowTransaction.updateOne(
-          {
-            _id: returned._id,
-            status: 'returned',
-          },
-          {
-            $set: {
-              status: 'active',
-              returnedAt: null,
-              returnedBy: null,
-              fineAmountMinor: 0,
-            },
-          }
-        )
-      }
-
-      if (copy) {
-        await BookCopy.updateOne(
-          {
-            _id: copy._id,
-            status: 'available',
-          },
-          {
-            $set: {
-              status: 'borrowed',
-            },
-          }
-        )
-
-        if (bookLoanCountDecremented) {
-          await Book.updateOne(
+        if (returned) {
+          await BorrowTransaction.updateOne(
             {
-              bookId: copy.bookId,
+              _id: returned._id,
+              status: 'returned',
             },
             {
-              $inc: {
-                activeLoans: 1,
+              $set: {
+                status: 'active',
+                returnedAt: null,
+                returnedBy: null,
+                fineAmountMinor: 0,
               },
             }
           )
+        }
+
+        if (copy) {
+          await BookCopy.updateOne(
+            {
+              _id: copy._id,
+              status: 'available',
+            },
+            {
+              $set: {
+                status: 'borrowed',
+              },
+            }
+          )
+
+          if (bookLoanCountDecremented) {
+            await Book.updateOne(
+              {
+                bookId: copy.bookId,
+              },
+              {
+                $inc: {
+                  activeLoans: 1,
+                },
+              }
+            )
+          }
         }
       }
 
@@ -3557,6 +3713,7 @@ router.post(
 
 // --------------------------------------------------
 // Borrowing transactions
+// --------------------------------------------------
 // --------------------------------------------------
 
 router.get(

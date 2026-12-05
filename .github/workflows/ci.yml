@@ -68,20 +68,10 @@ jobs:
 
   integration-e2e:
     runs-on: ubuntu-latest
-    services:
-      mongodb:
-        image: mongo:8.0
-        ports:
-          - 27017:27017
-        options: >-
-          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\").ok'"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
     env:
       NODE_ENV: test
       PORT: 8000
-      MONGODB_URI: mongodb://127.0.0.1:27017/libracore_e2e
+      MONGODB_URI: mongodb://127.0.0.1:27017/libracore_e2e?replicaSet=rs0
       JWT_ACCESS_SECRET: ci-only-secret-do-not-use-outside-github-actions-1234567890
       QR_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
       API_PROXY_TARGET: http://127.0.0.1:8000
@@ -95,6 +85,37 @@ jobs:
         run: npm ci --prefix backend
       - name: Install frontend dependencies
         run: npm ci --prefix frontend
+      - name: Start MongoDB replica set for transaction tests
+        run: |
+          docker run -d --name libracore-mongodb -p 27017:27017 mongo:8.0 --replSet rs0 --bind_ip_all
+
+          for attempt in $(seq 1 30); do
+            if docker exec libracore-mongodb mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok' | grep -q 1; then
+              break
+            fi
+            sleep 2
+          done
+
+          docker exec libracore-mongodb mongosh --quiet --eval '
+            try {
+              rs.status()
+            } catch (error) {
+              rs.initiate({
+                _id: "rs0",
+                members: [{ _id: 0, host: "127.0.0.1:27017" }]
+              })
+            }
+          '
+
+          for attempt in $(seq 1 30); do
+            if docker exec libracore-mongodb mongosh --quiet --eval 'rs.status().myState === 1' | grep -q true; then
+              exit 0
+            fi
+            sleep 2
+          done
+
+          docker logs libracore-mongodb
+          exit 1
       - name: Seed isolated MongoDB integration fixture
         run: npm run seed:e2e --prefix backend
       - name: Start API and wait for MongoDB readiness

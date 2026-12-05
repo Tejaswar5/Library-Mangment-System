@@ -1,5 +1,5 @@
 param(
-    [string]$MongoUri = 'mongodb://127.0.0.1:27017/libracore_e2e'
+    [string]$MongoUri = 'mongodb://127.0.0.1:27018/libracore_e2e?replicaSet=libracore-rs'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -8,7 +8,7 @@ $backend = Join-Path $root 'backend'
 $frontend = Join-Path $root 'frontend'
 $databaseMatch = [regex]::Match($MongoUri, '^mongodb(?:\+srv)?://(?:[^/@]+@)?[^/]+/([^?]+)')
 if (-not $databaseMatch.Success -or -not $databaseMatch.Groups[1].Value.EndsWith('_e2e')) {
-    throw 'Use a disposable MongoDB URI whose database name ends in _e2e. Example: mongodb://127.0.0.1:27017/libracore_e2e'
+    throw 'Use a disposable MongoDB URI whose database name ends in _e2e. Example: mongodb://127.0.0.1:27018/libracore_e2e?replicaSet=libracore-rs'
 }
 if (Test-NetConnection 127.0.0.1 -Port 8000 -InformationLevel Quiet) {
     throw 'Port 8000 is already in use. Stop the existing backend before starting live E2E tests.'
